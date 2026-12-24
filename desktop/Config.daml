@@ -1,0 +1,11 @@
+<ArcGIS defaultAssembly="ProBridgeThemes.dll" defaultNamespace="ProBridge" xmlns="http://schemas.esri.com/DADF/Registry">
+  <AddInInfo id="{a374454f-d6ed-4422-b192-a35b274d7008}" version="4.0" desktopVersion="3.0.36056">
+    <Name>ArcGIS Pro Bridge Live</Name>
+    <Description>让当前 Windows 用户的 MCP 客户端读取和控制活动地图、图层与选择集，创建布局并导出地图。</Description>
+    <Author>Sangwxx</Author>
+    <Subject>Framework</Subject>
+  </AddInInfo>
+  <modules>
+    <insertModule id="Sangwxx_ArcGISProBridge_Live" className="LiveModule" autoLoad="true" caption="ArcGIS Pro Bridge Live" />
+  </modules>
+</ArcGIS>

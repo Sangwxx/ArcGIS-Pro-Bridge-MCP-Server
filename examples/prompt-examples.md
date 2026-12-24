@@ -1,60 +1,19 @@
-# 提示词示例
+# 中文提示词
 
-下面这些句子可以直接发给支持 MCP 的 AI 客户端使用。
+把路径换成本机文件后，在客户端中发送。
 
-如果你是第一次接触这种工作流，建议先从“读取信息”开始，再逐步让 AI 执行 ArcPy。
+## 查看工程
 
-## 1. 先检查环境
+> 用 `inspect_project_context` 读取 `D:\GIS\City.aprx`，按布局列出每个地图框绑定的地图。
 
-请先检查 ArcGIS Pro 环境是否已经被正确发现，并告诉我当前使用的是哪个 Python 路径。
+> 用 `list_gis_layers` 读取同一工程，设置 `include_fields=true`，列出道路图层中保存的字段名和别名。
 
-## 2. 读取当前工程中的图层
+## 检查数据库
 
-请读取当前 ArcGIS Pro 工程中的地图和图层，并告诉我：
-- 有哪些地图
-- 每个地图里有哪些图层
-- 哪些图层的数据源已经断开
+> 用 `inspect_gdb` 检查 `D:\GIS\City.gdb`，按要素类列出几何类型和空间参考，标出空间参考未知的项。
 
-## 3. 读取指定 GDB 的结构
+## 分析数据
 
-请检查这个 GDB 的结构：`C:\GIS\Data\CityData.gdb`
+> 用 `buffer_features` 为 `D:\GIS\City.gdb\roads` 生成 50 米缓冲区，输出到 `D:\GIS\City.gdb\roads_50m`。先列出参数，等我确认后再运行，禁止覆盖已有数据。
 
-告诉我：
-- 有哪些要素类
-- 每个要素类有哪些字段
-- 使用的空间参考是什么
-
-## 4. 读取指定工程概览
-
-请读取这个 `.aprx` 工程：`C:\GIS\Projects\City.aprx`
-
-告诉我：
-- 有哪些地图
-- 有哪些布局
-- 每个布局里有哪些地图框
-- 默认地图候选是什么
-- 是否有失效的数据源
-
-## 5. 先生成 ArcPy，再执行
-
-请基于当前工程中的 `roads` 图层，生成一段 ArcPy Buffer 代码，缓冲距离为 50 米，输出到默认 GDB。
-
-先不要执行，先把代码给我确认。
-
-## 6. 直接执行 Buffer
-
-请执行 ArcPy Buffer：
-- 输入图层：`C:\GIS\Data\roads.shp`
-- 输出图层：`C:\GIS\Data\roads_buffer_50m.shp`
-- 距离：`50 Meters`
-
-执行后告诉我：
-- 是否成功
-- stdout 是什么
-- stderr 是什么
-
-## 7. 检查布局里的地图框
-
-请读取这个工程的布局和地图框：`C:\GIS\Projects\Report.aprx`
-
-告诉我每个地图框绑定的是哪个地图。
+> 用 `clip_features` 按 `D:\GIS\City.gdb\boundary` 裁剪刚才的缓冲区，输出到 `D:\GIS\City.gdb\roads_50m_clip`。先让我确认输出路径，完成后报告要素数量。

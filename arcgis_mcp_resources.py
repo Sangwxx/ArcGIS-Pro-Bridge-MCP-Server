@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from typing import Any, Callable
 
-from arcgis_runtime_utils import encode_resource_path
+from arcgis_runtime_utils import decode_resource_path, encode_resource_path
 
 
 def build_project_layers_resource_uri(
@@ -31,6 +31,11 @@ def result_to_dict(result: Any) -> dict[str, Any]:
     return asdict(result)
 
 
+def execution_metadata(result: Any) -> dict[str, Any]:
+    # 地图、字段等大对象只在顶层 data 返回一次。
+    return {f.name: getattr(result, f.name) for f in fields(result) if f.name != "data"}
+
+
 def coerce_result_data(result: Any) -> Any | None:
     if getattr(result, "data", None) is not None:
         return result.data
@@ -45,6 +50,28 @@ def coerce_result_data(result: Any) -> Any | None:
         return None
 
 
+def build_tool_payload(
+    result: Any,
+    *,
+    tool_name: str,
+    message: str | None = None,
+    inputs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "tool": tool_name,
+        "status": result.status,
+        "data": coerce_result_data(result),
+        "execution": execution_metadata(result),
+    }
+    if inputs is not None:
+        payload["inputs"] = inputs
+    if message:
+        payload["message"] = message
+    elif result.error:
+        payload["message"] = result.error.get("message")
+    return payload
+
+
 def build_resource_payload(
     result: Any,
     *,
@@ -56,7 +83,7 @@ def build_resource_payload(
         "resource_kind": resource_kind,
         "status": result.status,
         "data": coerce_result_data(result),
-        "execution": result_to_dict(result),
+        "execution": execution_metadata(result),
     }
     if getattr(result, "error", None):
         payload["message"] = result.error.get("message")
@@ -67,7 +94,6 @@ def register_resources(
     mcp: Any,
     *,
     server_name: str,
-    decode_resource_path: Callable[[str], str],
     discover_arcgis_pro_python: Callable[[], Any],
     arcgis_discovery_error: type[Exception],
     read_project_layers: Callable[..., Any],

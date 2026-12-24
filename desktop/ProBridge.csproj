@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <AssemblyName>ProBridgeThemes</AssemblyName>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <PlatformTarget>x64</PlatformTarget>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ArcBin Condition="'$(ArcBin)' == ''">$(registry:HKEY_LOCAL_MACHINE\SOFTWARE\ESRI\ArcGISPro@InstallDir)\bin</ArcBin>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+    <Reference Include="ArcGIS.Core" HintPath="$(ArcBin)\ArcGIS.Core.dll" Private="false"/>
+    <Reference Include="ArcGIS.Desktop.Framework" HintPath="$(ArcBin)\ArcGIS.Desktop.Framework.dll" Private="false"/>
+    <Reference Include="ArcGIS.Desktop.Core" HintPath="$(ArcBin)\Extensions\Core\ArcGIS.Desktop.Core.dll" Private="false"/>
+    <Reference Include="ArcGIS.Desktop.Layouts" HintPath="$(ArcBin)\Extensions\Layout\ArcGIS.Desktop.Layouts.dll" Private="false"/>
+    <Reference Include="ArcGIS.Desktop.Mapping" HintPath="$(ArcBin)\Extensions\Mapping\ArcGIS.Desktop.Mapping.dll" Private="false"/>
+  </ItemGroup>
+</Project>

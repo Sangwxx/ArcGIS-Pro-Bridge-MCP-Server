@@ -27,3 +27,14 @@ Thumbs.db
 .tmp-shell/
 .tmp-tests/
 arcgis-mcp-*/
+
+# Windows 便携包
+/build/
+/dist/
+
+# ArcGIS Pro 桌面扩展
+desktop/bin/
+desktop/obj/
+desktop/out/
+desktop/tests/bin/
+desktop/tests/obj/

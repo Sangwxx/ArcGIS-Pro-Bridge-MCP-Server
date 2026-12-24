@@ -3,83 +3,16 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any, Callable
 
-
-def run_arcpy_runtime_check(
-    *,
-    run_in_arcgis_env: Callable[..., Any],
-    build_arcpy_runtime_check_code: Callable[[], str],
-    timeout_seconds: int = 60,
-) -> Any:
-    return run_in_arcgis_env(
-        build_arcpy_runtime_check_code(),
-        timeout_seconds=timeout_seconds,
-        require_arcpy=True,
-    )
-
-
-def read_project_layers(
-    *,
-    run_in_arcgis_env: Callable[..., Any],
-    build_project_layers_code: Callable[..., str],
-    project_path: str | None = None,
-    open_current_project: bool = False,
-    timeout_seconds: int,
-    include_fields: bool,
-    include_data_source_details: bool,
-) -> Any:
-    return run_in_arcgis_env(
-        build_project_layers_code(
-            include_fields=include_fields,
-            include_data_source_details=include_data_source_details,
-        ),
-        project_path=project_path,
-        open_current_project=open_current_project,
-        timeout_seconds=timeout_seconds,
-        require_arcpy=True,
-    )
-
-
-def read_gdb_schema(
-    *,
-    run_in_arcgis_env: Callable[..., Any],
-    build_gdb_schema_code: Callable[[str], str],
-    gdb_path: str,
-) -> Any:
-    return run_in_arcgis_env(
-        build_gdb_schema_code(gdb_path),
-        workspace=gdb_path,
-        require_arcpy=True,
-    )
-
-
-def read_project_context(
-    *,
-    run_in_arcgis_env: Callable[..., Any],
-    build_project_context_code: Callable[..., str],
-    project_path: str | None = None,
-    open_current_project: bool = False,
-    timeout_seconds: int,
-    include_source_details: bool,
-) -> Any:
-    return run_in_arcgis_env(
-        build_project_context_code(include_source_details=include_source_details),
-        project_path=project_path,
-        open_current_project=open_current_project,
-        timeout_seconds=timeout_seconds,
-        require_arcpy=True,
-    )
+from arcgis_mcp_resources import coerce_result_data, result_to_dict
+from arcgis_runtime_utils import path_exists, timestamp_utc_iso
 
 
 def build_doctor_report(
     *,
     server_name: str,
-    timestamp_utc_iso: Callable[[], str],
     discover_arcgis_pro_python: Callable[[], Any],
     arcgis_discovery_error: type[Exception],
     run_runtime_check: Callable[..., Any],
-    path_exists: Callable[[str | None], bool],
-    result_to_dict: Callable[[Any], dict[str, Any]],
-    coerce_result_data: Callable[[Any], Any | None],
     timeout_seconds: int = 60,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = [

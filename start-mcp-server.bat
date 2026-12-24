@@ -1,36 +1,14 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal DisableDelayedExpansion
+cd /d "%~dp0" || exit /b 1
 
-rem ────────────────────────────────────────────
-rem  ArcGIS Pro Bridge MCP Server Launcher
-rem  for Claude Desktop / Cursor / Trae
-rem ────────────────────────────────────────────
-
-cd /d "%~dp0"
-
-rem -- locate uv --------------------------------------------------
-set UV_EXE=
-where uv >nul 2>&1
-if %errorlevel% equ 0 (
-    set UV_EXE=uv
-) else if exist "%USERPROFILE%\.local\bin\uv.exe" (
-    set UV_EXE=%USERPROFILE%\.local\bin\uv.exe
-) else if exist "%LOCALAPPDATA%\Programs\uv\uv.exe" (
-    set UV_EXE=%LOCALAPPDATA%\Programs\uv\uv.exe
-) else if exist "C:\Users\%USERNAME%\.cargo\bin\uv.exe" (
-    set UV_EXE=C:\Users\%USERNAME%\.cargo\bin\uv.exe
+for %%U in (uv.exe) do set "UV_EXE=%%~$PATH:U"
+for %%U in ("%USERPROFILE%\.local\bin\uv.exe" "%LOCALAPPDATA%\Programs\uv\uv.exe" "%USERPROFILE%\.cargo\bin\uv.exe") do (
+    if not defined UV_EXE if exist "%%~U" set "UV_EXE=%%~U"
 )
-
-if "%UV_EXE%"=="" (
-    echo [arcgis-mcp] ERROR: uv not found.
-    echo.
-    echo uv is required to run this server.
-    echo Install it from: https://github.com/astral-sh/uv
-    echo Or add "%USERPROFILE%\.local\bin" to your system PATH.
-    echo.
+if not defined UV_EXE (
+    echo [arcgis-mcp] uv.exe not found. https://docs.astral.sh/uv/ 1>&2
     exit /b 1
 )
-
-rem -- run server -------------------------------------------------
-"%UV_EXE%" run arcgis_mcp_server.py
+"%UV_EXE%" run --locked --no-dev arcgis_mcp_server.py
 exit /b %errorlevel%

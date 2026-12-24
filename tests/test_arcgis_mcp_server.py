@@ -10,7 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import arcgis_mcp_server as server
-from arcgis_runtime_utils import build_arcgis_subprocess_env, remove_tree
+from arcgis_runtime_utils import build_arcgis_subprocess_env, decode_resource_path, remove_tree
 
 TEST_TEMP_ROOT = Path.cwd() / ".tmp-tests"
 TEST_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -165,17 +165,14 @@ class RuntimeIsolationTests(unittest.TestCase):
         self.assertTrue((local_appdata_root / "ESRI" / "ArcGISPro" / "Toolboxes").exists())
 
     def test_run_in_arcgis_env_uses_isolated_subprocess_settings(self) -> None:
-        completed = type(
-            "CompletedProcess",
-            (),
-            {"returncode": 0, "stdout": "", "stderr": ""},
-        )()
-
         temp_dir = make_test_dir("runtime-")
         self.addCleanup(remove_tree, temp_dir)
 
         with patch("arcgis_mcp_server.create_temp_workspace", return_value=temp_dir):
-            with patch("arcgis_mcp_server.subprocess.run", return_value=completed) as mocked_run:
+            with patch("arcgis_mcp_server.subprocess.Popen") as mocked_run:
+                process = mocked_run.return_value.__enter__.return_value
+                process.communicate.return_value = ("", "")
+                process.returncode = 0
                 result_path = temp_dir / server.RESULT_FILENAME
                 result_path.write_text(
                     json.dumps(
@@ -258,7 +255,7 @@ class ResourceHelpersTests(unittest.TestCase):
         project_ref = resource_uri.split("/")[3]
 
         self.assertEqual(
-            server.decode_resource_path(project_ref),
+            decode_resource_path(project_ref),
             str(Path(project_path).resolve()),
         )
 
@@ -268,7 +265,7 @@ class ResourceHelpersTests(unittest.TestCase):
         project_ref = resource_uri.split("/")[3]
 
         self.assertEqual(
-            server.decode_resource_path(project_ref),
+            decode_resource_path(project_ref),
             str(Path(project_path).resolve()),
         )
 

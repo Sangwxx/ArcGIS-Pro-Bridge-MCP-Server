@@ -1,6 +1,6 @@
 [project]
 name = "arcgis-pro-bridge-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "通过 MCP 桥接 AI Agent 与本地 ArcGIS Pro 的 Python 服务端。"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,11 +14,9 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-  "mcp[cli]>=1.9.4",
+  "mcp>=1.27,<2",
+  "pywin32>=310; sys_platform == 'win32'",
 ]
-
-[project.scripts]
-arcgis-mcp-server = "arcgis_mcp_server:main"
 
 [dependency-groups]
 dev = [

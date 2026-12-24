@@ -36,30 +36,6 @@ ENV_INSPECT_PREFIXES = (
 )
 
 
-def build_tool_payload(
-    result: Any,
-    *,
-    tool_name: str,
-    result_to_dict: Any,
-    coerce_result_data: Any,
-    message: str | None = None,
-    inputs: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    payload = {
-        "tool": tool_name,
-        "status": result.status,
-        "data": coerce_result_data(result),
-        "execution": result_to_dict(result),
-    }
-    if inputs is not None:
-        payload["inputs"] = inputs
-    if message:
-        payload["message"] = message
-    elif result.error:
-        payload["message"] = result.error.get("message")
-    return payload
-
-
 def timestamp_utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -152,7 +128,7 @@ def build_execution_hint(stderr: str, error: dict[str, Any] | None) -> str | Non
         return "检测到 ArcGIS 数据锁定问题，请关闭占用该数据的图层、编辑会话或外部程序后重试。"
     if "license" in lowered and "not available" in lowered:
         return "检测到 ArcGIS 许可不可用，请确认 ArcGIS Pro 已完成登录并具有对应工具许可。"
-    if "module not found" in lowered and "arcpy" in lowered:
+    if "arcpy" in lowered and ("module not found" in lowered or "no module named" in lowered):
         return (
             "当前解释器无法导入 arcpy，请确认发现到的是 ArcGIS Pro 自带 Python，而不是普通 Python。"
         )
@@ -162,7 +138,7 @@ def build_execution_hint(stderr: str, error: dict[str, Any] | None) -> str | Non
 def collect_runtime_context(base_env: Mapping[str, str] | None = None) -> dict[str, Any]:
     env = dict(base_env or os.environ)
     interesting_env = {
-        key: value
+        key: value if key in ENV_INSPECT_KEYS else "***"
         for key, value in env.items()
         if key in ENV_INSPECT_KEYS or any(key.startswith(prefix) for prefix in ENV_INSPECT_PREFIXES)
     }

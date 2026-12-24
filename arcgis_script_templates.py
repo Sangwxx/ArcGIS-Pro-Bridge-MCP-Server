@@ -244,8 +244,8 @@ def build_project_context_code(include_source_details: bool = False) -> str:
         if not data_source:
             return {
                 "path": None,
-                "status": "missing",
-                "is_broken": True,
+                "status": "broken" if is_broken else "unavailable",
+                "is_broken": is_broken,
             }
 
         if not INCLUDE_SOURCE_DETAILS:
@@ -269,8 +269,8 @@ def build_project_context_code(include_source_details: bool = False) -> str:
         except Exception as exc:
             return {
                 "path": data_source,
-                "status": "broken",
-                "is_broken": True,
+                "status": "broken" if is_broken else "unverified",
+                "is_broken": is_broken,
                 "message": str(exc.__class__.__name__) + ": " + str(exc),
             }
 

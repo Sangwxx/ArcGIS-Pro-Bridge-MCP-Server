@@ -4,10 +4,11 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
-from textwrap import dedent
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -16,33 +17,28 @@ from arcgis_aprx_archive import (
     can_read_project_archive,
     read_project_context_from_archive,
     read_project_layers_from_archive,
+    read_project_summary,
 )
+from arcgis_desktop import export_map_layout, read_active_map, style_active_layer, update_active_map
 from arcgis_mcp_resources import (
     build_gdb_schema_resource_uri,
     build_project_context_resource_uri,
     build_project_layers_resource_uri,
     build_resource_payload,
+    build_tool_payload,
     coerce_result_data,
     register_resources,
     result_to_dict,
 )
-from arcgis_mcp_services import (
-    build_doctor_report,
-    read_gdb_schema,
-    read_project_context,
-    read_project_layers,
-    run_arcpy_runtime_check,
-)
+from arcgis_mcp_services import build_doctor_report
+from arcgis_progress import progress_tool, track_process
 from arcgis_runtime_utils import (
     build_arcgis_subprocess_env,
     build_execution_hint,
-    build_tool_payload,
     collect_runtime_context,
     create_temp_workspace,
-    decode_resource_path,
     guess_install_dir_from_python,
     normalize_path,
-    path_exists,
     remove_tree,
     resolve_temp_root,
     timestamp_utc_iso,
@@ -55,6 +51,7 @@ from arcgis_script_templates import (
     build_project_context_code,
     build_project_layers_code,
 )
+from arcgis_worker import worker
 
 try:
     import winreg
@@ -72,14 +69,20 @@ ARCGIS_PYTHON_RELATIVE_PATHS = (
     Path("bin/Python/envs/arcgispro-py3/python.exe"),
     Path("bin/Python/scripts/propy.bat"),
 )
-RUNNER_FILENAME = "arcgis_runner.py"
+# 便携版必须隔离脚本目录，避免 ArcGIS Python 加载打包环境的二进制模块。
+RUNNER_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    RUNNER_DIR /= "runner"
+RUNNER_PATH = RUNNER_DIR / "arcgis_runner.py"
 PAYLOAD_FILENAME = "payload.json"
 RESULT_FILENAME = "result.json"
 
 mcp = FastMCP(
     name=SERVER_NAME,
     instructions=(
-        "用于桥接 AI Agent 与本地 ArcGIS Pro。"
+        "用户询问当前窗口、活动地图或已选要素时，优先使用 read_active_map。"
+        "已保存的工程先用 inspect_project_context(summary_only=true)，"
+        "核验数据源才用 verify_sources=true。"
         "ArcPy 逻辑统一通过 ArcGIS Pro 自带 Python 子进程执行。"
     ),
     json_response=True,
@@ -111,91 +114,42 @@ class ArcPyExecutionResult:
     project_path: str | None = None
 
 
-def _iter_env_python_candidates() -> list[tuple[str, str, str]]:
-    candidates: list[tuple[str, str, str]] = []
-    explicit_python = os.environ.get("ARCGIS_PRO_PYTHON")
-    if explicit_python:
-        python_path = Path(explicit_python).expanduser()
-        normalized_python_path = normalize_path(python_path)
-        candidates.append(
-            (
-                "env:ARCGIS_PRO_PYTHON",
-                normalized_python_path,
-                guess_install_dir_from_python(normalized_python_path),
-            )
+def _iter_registry_install_dirs() -> Iterator[tuple[str, str]]:
+    if winreg is None:
+        return
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            for path in ARCGIS_REGISTRY_PATHS:
+                try:
+                    with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | view) as key:
+                        install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
+                except OSError:
+                    continue
+                if isinstance(install_dir, str) and install_dir.strip():
+                    yield f"registry:{path}", normalize_path(os.path.expandvars(install_dir))
+
+
+def _iter_install_dirs() -> Iterator[tuple[str, str]]:
+    if install_dir := os.environ.get("ARCGIS_PRO_INSTALL_DIR"):
+        yield "env:ARCGIS_PRO_INSTALL_DIR", normalize_path(install_dir)
+    yield from _iter_registry_install_dirs()
+
+
+def _iter_python_candidates() -> Iterator[ArcGISPythonInfo]:
+    if explicit := os.environ.get("ARCGIS_PRO_PYTHON"):
+        python = normalize_path(explicit)
+        yield ArcGISPythonInfo(
+            guess_install_dir_from_python(python), python, "env:ARCGIS_PRO_PYTHON"
         )
 
-    install_dir = os.environ.get("ARCGIS_PRO_INSTALL_DIR")
-    if install_dir:
-        install_path = Path(install_dir).expanduser()
-        normalized_install_path = normalize_path(install_path)
-        for relative_path in ARCGIS_PYTHON_RELATIVE_PATHS:
-            candidates.append(
-                (
-                    "env:ARCGIS_PRO_INSTALL_DIR",
-                    normalize_path(install_path / relative_path),
-                    normalized_install_path,
-                )
-            )
-
-    return candidates
-
-
-def _iter_registry_install_dirs() -> list[tuple[str, str]]:
-    if winreg is None:
-        return []
-
-    discovered: list[tuple[str, str]] = []
-    registry_views = [0]
-    key_read = getattr(winreg, "KEY_READ", 0)
-    for extra_flag_name in ("KEY_WOW64_64KEY", "KEY_WOW64_32KEY"):
-        extra_flag = getattr(winreg, extra_flag_name, 0)
-        if extra_flag:
-            registry_views.append(extra_flag)
-
-    for registry_path in ARCGIS_REGISTRY_PATHS:
-        for view_flag in registry_views:
-            try:
-                with winreg.OpenKey(
-                    winreg.HKEY_LOCAL_MACHINE, registry_path, 0, key_read | view_flag
-                ) as key:
-                    install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
-            except OSError:
-                continue
-            discovered.append((f"registry:{registry_path}", normalize_path(install_dir)))
-
-    return discovered
-
-
-def _build_python_candidates() -> list[tuple[str, str, str]]:
-    candidates: list[tuple[str, str, str]] = []
-    seen: set[str] = set()
-
-    for source, python_path, install_dir in _iter_env_python_candidates():
-        normalized = normalize_path(python_path)
-        if normalized in seen:
+    seen: set[Path] = set()
+    for source, install_dir in _iter_install_dirs():
+        root = Path(install_dir)
+        if root in seen:
             continue
-        seen.add(normalized)
-        candidates.append((source, normalized, install_dir))
-
-    for source, install_dir in _iter_registry_install_dirs():
-        install_path = Path(install_dir)
+        seen.add(root)
         for relative_path in ARCGIS_PYTHON_RELATIVE_PATHS:
-            python_path = normalize_path(install_path / relative_path)
-            if python_path in seen:
-                continue
-            seen.add(python_path)
-            candidates.append((source, python_path, normalize_path(install_path)))
-
-    filesystem_fallback = Path(r"C:\Program Files\ArcGIS\Pro")
-    for relative_path in ARCGIS_PYTHON_RELATIVE_PATHS:
-        python_path = normalize_path(filesystem_fallback / relative_path)
-        if python_path in seen:
-            continue
-        seen.add(python_path)
-        candidates.append(("filesystem:default", python_path, normalize_path(filesystem_fallback)))
-
-    return candidates
+            yield ArcGISPythonInfo(install_dir, normalize_path(root / relative_path), source)
 
 
 def clear_discovery_cache() -> None:
@@ -205,13 +159,9 @@ def clear_discovery_cache() -> None:
 @lru_cache(maxsize=1)
 def discover_arcgis_pro_python() -> ArcGISPythonInfo:
     """自动发现 ArcGIS Pro 自带 Python 解释器。"""
-    for source, python_path, install_dir in _build_python_candidates():
-        if Path(python_path).exists():
-            return ArcGISPythonInfo(
-                install_dir=normalize_path(install_dir),
-                python_executable=python_path,
-                source=source,
-            )
+    for candidate in _iter_python_candidates():
+        if Path(candidate.python_executable).is_file():
+            return candidate
 
     raise ArcGISDiscoveryError(
         "未找到 ArcGIS Pro Python 解释器。请确认已安装 ArcGIS Pro，"
@@ -219,97 +169,9 @@ def discover_arcgis_pro_python() -> ArcGISPythonInfo:
     )
 
 
-def _build_runner_script() -> str:
-    """生成在 ArcGIS Python 环境中执行的包装脚本。"""
-    return dedent(
-        """
-        from __future__ import annotations
-
-        import contextlib
-        import io
-        import json
-        import os
-        import sys
-        import traceback
-        from pathlib import Path
-
-        payload_path = Path(sys.argv[1])
-        result_path = Path(sys.argv[2])
-
-        payload = json.loads(payload_path.read_text(encoding="utf-8"))
-        code = payload["code"]
-        workspace = payload.get("workspace")
-        project_path = payload.get("project_path")
-        open_current_project = payload.get("open_current_project", False)
-        require_arcpy = payload.get("require_arcpy", True)
-
-        stdout_buffer = io.StringIO()
-        stderr_buffer = io.StringIO()
-        namespace = {
-            "__name__": "__main__",
-            "__file__": str(payload_path.with_name("user_code.py")),
-        }
-        namespace["__arcgis_mcp_result__"] = None
-
-        def set_result(value):
-            namespace["__arcgis_mcp_result__"] = value
-
-        namespace["set_result"] = set_result
-        error = None
-        status = "success"
-
-        try:
-            arcpy = None
-            if require_arcpy:
-                import arcpy  # type: ignore
-
-                namespace["arcpy"] = arcpy
-                if workspace:
-                    arcpy.env.workspace = workspace
-
-                def open_project(path=None):
-                    target = path or project_path or "CURRENT"
-                    return arcpy.mp.ArcGISProject(target)
-
-                namespace["open_project"] = open_project
-
-                if project_path:
-                    namespace["arcgis_project"] = arcpy.mp.ArcGISProject(project_path)
-                elif open_current_project:
-                    namespace["arcgis_project"] = arcpy.mp.ArcGISProject("CURRENT")
-
-            os.environ["ARCGIS_MCP_WORKSPACE"] = workspace or ""
-            os.environ["ARCGIS_MCP_PROJECT_PATH"] = project_path or ""
-
-            with (
-                contextlib.redirect_stdout(stdout_buffer),
-                contextlib.redirect_stderr(stderr_buffer),
-            ):
-                exec(compile(code, namespace["__file__"], "exec"), namespace, namespace)
-        except Exception as exc:  # noqa: BLE001
-            status = "error"
-            error = {
-                "type": exc.__class__.__name__,
-                "message": str(exc),
-                "traceback": traceback.format_exc(),
-            }
-
-        result = {
-            "status": status,
-            "stdout": stdout_buffer.getvalue(),
-            "stderr": stderr_buffer.getvalue(),
-            "data": namespace.get("__arcgis_mcp_result__"),
-            "error": error,
-            "workspace": workspace,
-            "project_path": project_path,
-        }
-        result_path.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2, default=str),
-            encoding="utf-8",
-        )
-        sys.exit(0 if status == "success" else 1)
-        """
-    ).strip()
+def _decode_output(value: str | bytes | None) -> str:
+    # 超时异常中的输出即使在文本模式下也可能是字节串。
+    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
 
 
 def run_in_arcgis_env(
@@ -321,6 +183,7 @@ def run_in_arcgis_env(
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     python_executable: str | None = None,
     require_arcpy: bool = True,
+    reuse_worker: bool = False,
 ) -> ArcPyExecutionResult:
     """在 ArcGIS Pro Python 环境中执行代码，并回收结构化结果。"""
     resolved_python = python_executable
@@ -332,7 +195,6 @@ def run_in_arcgis_env(
     try:
         payload_path = temp_path / PAYLOAD_FILENAME
         result_path = temp_path / RESULT_FILENAME
-        runner_path = temp_path / RUNNER_FILENAME
         local_appdata_path = temp_path / "localappdata"
 
         payload = {
@@ -342,30 +204,57 @@ def run_in_arcgis_env(
             "open_current_project": open_current_project,
             "require_arcpy": require_arcpy,
         }
-        payload_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        runner_path.write_text(_build_runner_script(), encoding="utf-8")
+        payload_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
         try:
-            completed = subprocess.run(  # noqa: S603
-                [resolved_python, str(runner_path), str(payload_path), str(result_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
-                cwd=str(temp_path),
-                env=build_arcgis_subprocess_env(local_appdata_root=local_appdata_path),
-                timeout=timeout_seconds,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            if reuse_worker and Path(resolved_python).suffix.lower() != ".bat":
+                result_payload = worker.run(
+                    resolved_python, RUNNER_PATH, payload_path, result_path, timeout_seconds
+                )
+                exit_code = int(result_payload["status"] != "success")
+            else:
+                with subprocess.Popen(  # noqa: S603
+                    [resolved_python, str(RUNNER_PATH), str(payload_path), str(result_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    stdin=subprocess.DEVNULL,
+                    cwd=str(temp_path),
+                    env=build_arcgis_subprocess_env(local_appdata_root=local_appdata_path),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                ) as process:
+                    try:
+                        with track_process(process):
+                            stdout, stderr = process.communicate(timeout=timeout_seconds)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                        raise
+                    exit_code = process.returncode
+                if result_path.exists():
+                    result_payload = json.loads(result_path.read_text(encoding="utf-8"))
+                else:
+                    result_payload = {
+                        "status": "error",
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "data": None,
+                        "error": {
+                            "type": "RunnerExecutionError",
+                            "message": "ArcGIS Python 子进程未生成结果文件。",
+                        },
+                        "workspace": workspace,
+                        "project_path": project_path,
+                    }
         except subprocess.TimeoutExpired as exc:
             return ArcPyExecutionResult(
                 status="error",
                 exit_code=-1,
                 python_executable=normalize_path(resolved_python),
-                stdout=exc.stdout or "",
-                stderr=exc.stderr or "",
+                stdout=_decode_output(exc.stdout),
+                stderr=_decode_output(exc.stderr),
                 data=None,
                 error={
                     "type": "TimeoutExpired",
@@ -376,31 +265,28 @@ def run_in_arcgis_env(
                 project_path=project_path,
             )
 
-        if result_path.exists():
-            result_payload = json.loads(result_path.read_text(encoding="utf-8"))
-        else:
-            result_payload = {
-                "status": "error",
-                "stdout": completed.stdout,
-                "stderr": completed.stderr,
-                "data": None,
-                "error": {
-                    "type": "RunnerExecutionError",
-                    "message": "ArcGIS Python 子进程未生成结果文件。",
-                },
-                "workspace": workspace,
-                "project_path": project_path,
-            }
+        except OSError as exc:
+            return ArcPyExecutionResult(
+                status="error",
+                exit_code=-1,
+                python_executable=resolved_python,
+                stdout="",
+                stderr=str(exc),
+                error={"type": type(exc).__name__, "message": str(exc)},
+                workspace=workspace,
+                project_path=project_path,
+            )
+
     finally:
         remove_tree(temp_path)
 
     hint = build_execution_hint(result_payload.get("stderr", ""), result_payload.get("error"))
     return ArcPyExecutionResult(
         status=result_payload.get("status", "error"),
-        exit_code=completed.returncode,
+        exit_code=exit_code,
         python_executable=normalize_path(resolved_python),
         stdout=result_payload.get("stdout", ""),
-        stderr=result_payload.get("stderr", completed.stderr),
+        stderr=result_payload.get("stderr", ""),
         data=result_payload.get("data"),
         error=result_payload.get("error"),
         hint=hint,
@@ -413,10 +299,8 @@ def _run_arcpy_runtime_check(
     *,
     timeout_seconds: int = 60,
 ) -> ArcPyExecutionResult:
-    return run_arcpy_runtime_check(
-        run_in_arcgis_env=run_in_arcgis_env,
-        build_arcpy_runtime_check_code=build_arcpy_runtime_check_code,
-        timeout_seconds=timeout_seconds,
+    return run_in_arcgis_env(
+        build_arcpy_runtime_check_code(), timeout_seconds=timeout_seconds, reuse_worker=True
     )
 
 
@@ -444,23 +328,18 @@ def _read_project_layers(
             project_path=project_path,
         )
 
-    return read_project_layers(
-        run_in_arcgis_env=run_in_arcgis_env,
-        build_project_layers_code=build_project_layers_code,
+    return run_in_arcgis_env(
+        build_project_layers_code(
+            include_fields=include_fields, include_data_source_details=include_data_source_details
+        ),
         project_path=project_path,
         open_current_project=open_current_project,
         timeout_seconds=timeout_seconds,
-        include_fields=include_fields,
-        include_data_source_details=include_data_source_details,
     )
 
 
 def _read_gdb_schema(gdb_path: str) -> ArcPyExecutionResult:
-    return read_gdb_schema(
-        run_in_arcgis_env=run_in_arcgis_env,
-        build_gdb_schema_code=build_gdb_schema_code,
-        gdb_path=gdb_path,
-    )
+    return run_in_arcgis_env(build_gdb_schema_code(gdb_path), workspace=gdb_path, reuse_worker=True)
 
 
 def _read_project_context(
@@ -485,26 +364,20 @@ def _read_project_context(
             project_path=project_path,
         )
 
-    return read_project_context(
-        run_in_arcgis_env=run_in_arcgis_env,
-        build_project_context_code=build_project_context_code,
+    return run_in_arcgis_env(
+        build_project_context_code(include_source_details=include_source_details),
         project_path=project_path,
         open_current_project=open_current_project,
         timeout_seconds=timeout_seconds,
-        include_source_details=include_source_details,
     )
 
 
 def _build_doctor_report(timeout_seconds: int = 60) -> dict[str, Any]:
     return build_doctor_report(
         server_name=SERVER_NAME,
-        timestamp_utc_iso=timestamp_utc_iso,
         discover_arcgis_pro_python=discover_arcgis_pro_python,
         arcgis_discovery_error=ArcGISDiscoveryError,
         run_runtime_check=_run_arcpy_runtime_check,
-        path_exists=path_exists,
-        result_to_dict=result_to_dict,
-        coerce_result_data=coerce_result_data,
         timeout_seconds=timeout_seconds,
     )
 
@@ -512,7 +385,6 @@ def _build_doctor_report(timeout_seconds: int = 60) -> dict[str, Any]:
 _resource_handlers = register_resources(
     mcp,
     server_name=SERVER_NAME,
-    decode_resource_path=decode_resource_path,
     discover_arcgis_pro_python=discover_arcgis_pro_python,
     arcgis_discovery_error=ArcGISDiscoveryError,
     read_project_layers=lambda **kwargs: _read_project_layers(**kwargs),
@@ -526,6 +398,12 @@ project_layers_resource = _resource_handlers["project_layers_resource"]
 current_project_context_resource = _resource_handlers["current_project_context_resource"]
 project_context_resource = _resource_handlers["project_context_resource"]
 gdb_schema_resource = _resource_handlers["gdb_schema_resource"]
+
+
+progress_tool(mcp)(read_active_map)
+progress_tool(mcp)(update_active_map)
+progress_tool(mcp)(style_active_layer)
+progress_tool(mcp)(export_map_layout)
 
 
 @mcp.tool()
@@ -555,7 +433,7 @@ def ping() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def health_check(timeout_seconds: int = 30) -> dict[str, Any]:
     """返回轻量级健康检查，帮助快速判断 MCP 与 ArcGIS 环境是否可用。"""
     payload: dict[str, Any] = {
@@ -605,7 +483,7 @@ def health_check(timeout_seconds: int = 30) -> dict[str, Any]:
     return payload
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def doctor(timeout_seconds: int = 60) -> dict[str, Any]:
     """返回面向 GISer 的完整环境诊断报告。"""
     return _build_doctor_report(timeout_seconds=timeout_seconds)
@@ -622,7 +500,7 @@ def debug_runtime_context() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def execute_arcpy_code(
     code: str,
     workspace: str | None = None,
@@ -648,7 +526,7 @@ def execute_arcpy_code(
     return result_to_dict(result)
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def buffer_features(
     in_features: str,
     out_feature_class: str,
@@ -672,7 +550,7 @@ def buffer_features(
             ),
             workspace=workspace,
             timeout_seconds=timeout_seconds,
-            require_arcpy=True,
+            reuse_worker=True,
         )
     except ArcGISDiscoveryError as exc:
         return {
@@ -684,8 +562,6 @@ def buffer_features(
     return build_tool_payload(
         result,
         tool_name="buffer_features",
-        result_to_dict=result_to_dict,
-        coerce_result_data=coerce_result_data,
         message="Buffer 执行完成。" if result.status == "success" else None,
         inputs={
             "in_features": in_features,
@@ -700,7 +576,7 @@ def buffer_features(
     )
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def clip_features(
     in_features: str,
     clip_features_path: str,
@@ -720,7 +596,7 @@ def clip_features(
             ),
             workspace=workspace,
             timeout_seconds=timeout_seconds,
-            require_arcpy=True,
+            reuse_worker=True,
         )
     except ArcGISDiscoveryError as exc:
         return {
@@ -732,8 +608,6 @@ def clip_features(
     return build_tool_payload(
         result,
         tool_name="clip_features",
-        result_to_dict=result_to_dict,
-        coerce_result_data=coerce_result_data,
         message="Clip 执行完成。" if result.status == "success" else None,
         inputs={
             "in_features": in_features,
@@ -793,7 +667,7 @@ def build_gis_resource_uri(
     }
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def list_gis_layers(
     project_path: str | None = None,
     open_current_project: bool = False,
@@ -819,20 +693,37 @@ def list_gis_layers(
     )
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def inspect_project_context(
     project_path: str | None = None,
     open_current_project: bool = False,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     include_source_details: bool = False,
+    summary_only: bool = False,
+    verify_sources: bool = False,
 ) -> dict[str, Any]:
-    """读取工程概览，包括布局、地图框、默认地图候选与数据源状态。"""
-    result = _read_project_context(
-        project_path=project_path,
-        open_current_project=open_current_project,
-        timeout_seconds=timeout_seconds,
-        include_source_details=include_source_details,
-    )
+    """已保存工程优先用 summary_only=true。核验数据源时用 verify_sources=true 调用 ArcPy。"""
+    if summary_only:
+        if not project_path or open_current_project or verify_sources or include_source_details:
+            return {
+                "status": "error",
+                "message": "摘要只接受已保存的工程路径，不支持连接详情或实时验证。",
+            }
+        return {"status": "success", "data": read_project_summary(project_path)}
+    if verify_sources:
+        result = run_in_arcgis_env(
+            build_project_context_code(include_source_details=True),
+            project_path=project_path,
+            open_current_project=open_current_project,
+            timeout_seconds=timeout_seconds,
+        )
+    else:
+        result = _read_project_context(
+            project_path=project_path,
+            open_current_project=open_current_project,
+            timeout_seconds=timeout_seconds,
+            include_source_details=include_source_details,
+        )
     return build_resource_payload(
         result,
         resource_uri=build_project_context_resource_uri(
@@ -843,7 +734,7 @@ def inspect_project_context(
     )
 
 
-@mcp.tool()
+@progress_tool(mcp)
 def inspect_gdb(gdb_path: str) -> dict[str, Any]:
     """检查 GDB 的要素类、字段与空间参考，并返回对应 Resource URI。"""
     result = _read_gdb_schema(gdb_path)
@@ -854,21 +745,30 @@ def inspect_gdb(gdb_path: str) -> dict[str, Any]:
     )
 
 
-@mcp.tool()
-def generate_sync_plan(
-    source_description: str, project_context: str | None = None
-) -> dict[str, Any]:
-    """数据同步逻辑的占位接口，后续可扩展为差异分析与脚本生成能力。"""
-    return {
-        "status": "todo",
-        "message": "数据同步能力尚未实现，当前版本已预留工具接口。",
-        "source_description": source_description,
-        "project_context": project_context,
-    }
-
-
 def main() -> None:
     """服务启动入口。"""
+    if len(sys.argv) == 3 and sys.argv[1] == "--summary":
+        sys.stdout.buffer.write(
+            json.dumps(read_project_summary(sys.argv[2]), ensure_ascii=False).encode("utf-8")
+        )
+        return
+    if sys.argv[1:] == ["--config"]:
+        command = {"command": sys.executable}
+        if not getattr(sys, "frozen", False):
+            command["args"] = [str(Path(__file__).resolve())]
+        config = {"mcpServers": {"arcgis-pro-bridge": command}}
+        sys.stdout.buffer.write(json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"))
+        return
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        # 避免打包程序的 DLL 搜索目录影响独立的 ArcGIS Python。
+        import ctypes
+
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+        # MCP 关闭包装流时保留原始输出句柄，供便携版启动器退出时刷新。
+        with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as output:
+            with redirect_stdout(output):
+                mcp.run()
+        return
     if sys.platform != "win32":
         print("警告：ArcGIS Pro MCP Server 设计目标平台为 Windows。", file=sys.stderr)
     mcp.run()

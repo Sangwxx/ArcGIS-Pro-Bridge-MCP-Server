@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -14,21 +17,17 @@ def can_read_project_archive(project_path: str | None, *, open_current_project: 
 
 
 class AprxArchiveReader:
-    def __init__(self, project_path: str) -> None:
+    def __init__(self, project_path: str, archive: zipfile.ZipFile) -> None:
         self.project_path = Path(project_path).expanduser().resolve(strict=False)
         self.project_dir = self.project_path.parent
-        self._zip = zipfile.ZipFile(self.project_path)
+        self._zip = archive
         self._json_cache: dict[str, dict[str, Any]] = {}
         self.index = self._read_json("Index.json")
         self.project = self._read_json("GISProject.json")
         self.nodes = self.index.get("Nodes", [])
-        self.nodes_by_id = {node["NodeId"]: node for node in self.nodes}
         self.map_nodes = [node for node in self.nodes if node.get("NodeType") == "Map"]
         self.layout_nodes = [node for node in self.nodes if node.get("NodeType") == "Layout"]
         self._map_name_by_uri: dict[str, str] = {}
-
-    def close(self) -> None:
-        self._zip.close()
 
     def _read_json(self, member_name: str) -> dict[str, Any]:
         if member_name not in self._json_cache:
@@ -218,10 +217,10 @@ class AprxArchiveReader:
             "spatial_reference": self._parse_spatial_reference(map_json.get("spatialReference")),
             "layer_count": len(layers),
             "table_count": 0,
-            "broken_layer_count": 0,
+            "broken_layer_count": None,
             "layers": layers,
             "tables": [],
-            "broken_layers": [],
+            "broken_layers": None,
         }
 
     def _summarize_map_frame(self, element: dict[str, Any]) -> dict[str, Any]:
@@ -313,7 +312,7 @@ class AprxArchiveReader:
                 "default_toolbox": self.project.get("defaultToolbox"),
                 "map_count": len(maps),
                 "layout_count": len(layouts),
-                "broken_layer_count": 0,
+                "broken_layer_count": None,
                 "source_validation_mode": (
                     "archive_metadata_only"
                     if not include_source_details
@@ -323,9 +322,87 @@ class AprxArchiveReader:
             "default_map_candidate": default_map_candidate,
             "maps": maps,
             "layouts": layouts,
-            "broken_data_sources": [],
+            "broken_data_sources": None,
             "read_mode": "aprx_archive",
         }
+
+    def summary(self) -> dict[str, Any]:
+        """只读地图头和前 20 个顶层图层的名称，不探测数据源。"""
+        maps = []
+        for node in self.map_nodes:
+            item = self._read_json(node["FileName"])
+            refs = item.get("layers") or []
+            sr = item.get("spatialReference") or {}
+            names = []
+            for ref in refs[:20]:
+                member = self._resolve_cim_path(ref)
+                names.append(self._read_json(member).get("name") if member else None)
+            maps.append(
+                {
+                    "name": item.get("name"),
+                    "wkid": sr.get("latestWkid") or sr.get("wkid"),
+                    "layer_count": len(refs),
+                    "layers": names,
+                    "omitted": max(0, len(refs) - len(names)),
+                }
+            )
+        return {
+            "project": self.project_path.stem,
+            "read_mode": "aprx_archive",
+            "sources_checked": False,
+            "map_count": len(maps),
+            "layout_count": len(self.layout_nodes),
+            "maps": maps,
+        }
+
+
+# 仅缓存归档快照。保存或替换文件后版本键变化，实时 ArcPy 结果不经过此处。
+_cache: OrderedDict[tuple, bytes] = OrderedDict()
+_lock = threading.Lock()
+_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _read_snapshot(project_path: str, kind: str, **options: bool) -> dict[str, Any]:
+    path = Path(project_path).expanduser().resolve()
+    stat = path.stat()
+    key = (
+        os.path.normcase(str(path)),
+        stat.st_ino,
+        stat.st_mtime_ns,
+        stat.st_size,
+        kind,
+        tuple(sorted(options.items())),
+    )
+    with _lock:
+        cached = _cache.get(key)
+        if cached is not None:
+            _cache.move_to_end(key)
+    if cached is not None:
+        return json.loads(cached)
+
+    with zipfile.ZipFile(path) as archive:
+        reader = AprxArchiveReader(str(path), archive)
+        if kind == "summary":
+            data = reader.summary()
+        elif kind == "layers":
+            data = reader.read_project_layers(**options)
+        else:
+            data = reader.read_project_context(**options)
+
+    # 不保留详细连接信息。缓存序列化内容，调用方修改结果不会污染下次读取。
+    if options.get("include_source_details") or options.get("include_data_source_details"):
+        return data
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(encoded) <= _MAX_BYTES:
+        with _lock:
+            _cache[key] = encoded
+            while len(_cache) > 16 or sum(map(len, _cache.values())) > _MAX_BYTES:
+                _cache.popitem(last=False)
+    return data
+
+
+def read_project_summary(project_path: str) -> dict[str, Any]:
+    return _read_snapshot(project_path, "summary")
 
 
 def read_project_layers_from_archive(
@@ -334,14 +411,12 @@ def read_project_layers_from_archive(
     include_fields: bool = False,
     include_data_source_details: bool = False,
 ) -> dict[str, Any]:
-    reader = AprxArchiveReader(project_path)
-    try:
-        return reader.read_project_layers(
-            include_fields=include_fields,
-            include_data_source_details=include_data_source_details,
-        )
-    finally:
-        reader.close()
+    return _read_snapshot(
+        project_path,
+        "layers",
+        include_fields=include_fields,
+        include_data_source_details=include_data_source_details,
+    )
 
 
 def read_project_context_from_archive(
@@ -349,8 +424,10 @@ def read_project_context_from_archive(
     *,
     include_source_details: bool = False,
 ) -> dict[str, Any]:
-    reader = AprxArchiveReader(project_path)
-    try:
-        return reader.read_project_context(include_source_details=include_source_details)
-    finally:
-        reader.close()
+    return _read_snapshot(project_path, "context", include_source_details=include_source_details)
+
+
+if __name__ == "__main__":
+    import sys
+
+    print(json.dumps(read_project_summary(sys.argv[1]), ensure_ascii=False))
